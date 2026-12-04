@@ -46,19 +46,25 @@ def image_to_bgr(msg):
 
 
 def has_crossed_forearms(points, scores):
-    """Detect crossed forearms with relaxed geometric thresholds."""
+    """Detect crossed arms using shoulders and wrists."""
 
-    # Lower keypoint confidence requirement.
-    if any(scores[index] < 0.35 for index in range(5, 11)):
+    # Only require shoulders and wrists.
+    required = (5, 6, 9, 10)
+
+    if any(not scores[i] >= 0.25 for i in required):
         return False
 
-    left_shoulder, right_shoulder, \
-    left_elbow, right_elbow, \
-    left_wrist, right_wrist = points[5:11]
+    left_shoulder = points[5]
+    right_shoulder = points[6]
 
-    shoulder_width = abs(left_shoulder[0] - right_shoulder[0])
+    left_wrist = points[9]
+    right_wrist = points[10]
 
-    if shoulder_width < 15:
+    shoulder_width = abs(
+        left_shoulder[0] - right_shoulder[0]
+    )
+
+    if shoulder_width < 10:
         return False
 
     center_x, shoulder_y = (
@@ -69,46 +75,29 @@ def has_crossed_forearms(points, scores):
         left_shoulder[0] - right_shoulder[0]
     )
 
-    # Allow wrists to cross only slightly.
-    margin = 0.02 * shoulder_width
+    # Each wrist should be on the opposite side
+    # of the body, allowing a small tolerance.
+    tolerance = 0.10 * shoulder_width
 
-    wrists_crossed = (
-        (left_wrist[0] - center_x) * direction < -margin
-        and
-        (right_wrist[0] - center_x) * direction > margin
+    left_crossed = (
+        (left_wrist[0] - center_x) * direction
+        < tolerance
     )
 
-    # Allow elbows to move closer to the body center.
-    elbows_valid = (
-        (left_elbow[0] - center_x) * direction
-        > -0.10 * shoulder_width
-        and
-        (right_elbow[0] - center_x) * direction
-        < 0.10 * shoulder_width
+    right_crossed = (
+        (right_wrist[0] - center_x) * direction
+        > -tolerance
     )
 
-    # Allow a larger vertical gesture region.
-    wrists_in_range = all(
-        shoulder_y - 0.50 * shoulder_width
+    # Both wrists should be within the chest region.
+    vertical_valid = all(
+        shoulder_y - 0.6 * shoulder_width
         < wrist[1]
-        < shoulder_y + 1.20 * shoulder_width
+        < shoulder_y + 1.5 * shoulder_width
         for wrist in (left_wrist, right_wrist)
     )
 
-    # Distinguish an intentional X from ordinary folded arms.
-    wrists_above_elbows = (
-        left_wrist[1] < left_elbow[1]
-        and
-        right_wrist[1] < right_elbow[1]
-    )
-
-    # No longer require exact forearm intersection.
-    return (
-        wrists_crossed
-        and elbows_valid
-        and wrists_in_range
-        and wrists_above_elbows
-    )
+    return left_crossed and right_crossed and vertical_valid
 
 
 def run_detection(node):
