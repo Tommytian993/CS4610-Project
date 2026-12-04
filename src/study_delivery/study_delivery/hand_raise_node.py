@@ -1,29 +1,70 @@
-import time 
+import time
 
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
-import rclpy 
+import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import String  # current stage simple strings for denoting someone requesting service
 
 
+STATE_TIMEOUT = 1.0
+MAX_FRAME_GAP = 0.5
+
+
 class HandRaiseNode(Node):
     def __init__(self):
-        super().__init__("hand_raise_detector") 
-        # Publisher：send /delivery/request String messages
-        self.request_publisher = self.create_publisher(String, "/delivery/request", 10)
-        self.declare_parameter("camera_index", 0)  # allow using ros index to choose camera
+        super().__init__("hand_raise_detector")
+        self.declare_parameter("camera_index", 0)
         self.declare_parameter("image_topic", "")
         self.declare_parameter("enable_delivery_demo", False)
-        self.crossed_arms_publisher = (
-            self.create_publisher(String, "/delivery/handover_gesture", 10)
-            if self.get_parameter("enable_delivery_demo").value else None
-        )
-        self.get_logger().info("Ready: raise a hand for one second to publish a request.")
+        self.declare_parameter("shirt_color_test", False)
+        self.delivery_demo = self.get_parameter("enable_delivery_demo").value
+        self.shirt_color_test = self.get_parameter("shirt_color_test").value
+        self.delivery_state = None
+        self.state_received_at = None
+        self.phase_revision = 0
+
+        if self.delivery_demo:
+            self.state_subscription = self.create_subscription(
+                String, "/delivery/state", self.on_delivery_state, 1
+            )
+        if self.shirt_color_test:
+            self.get_logger().info("Shirt-color test enabled. Gesture publishing is disabled.")
+        else:
+            self.request_publisher = self.create_publisher(String, "/delivery/request", 10)
+            if self.delivery_demo:
+                self.crossed_arms_publisher = self.create_publisher(
+                    String, "/delivery/handover_gesture", 10
+                )
+
+    def on_delivery_state(self, message):
+        now = time.monotonic()
+        if self.active_state(now) != message.data:
+            self.phase_revision += 1
+        self.delivery_state = message.data
+        self.state_received_at = now
+
+    def active_state(self, now):
+        if not self.delivery_demo:
+            return "STANDALONE"
+        if self.state_received_at is None:
+            return "WAITING FOR STATE"
+        if now - self.state_received_at >= STATE_TIMEOUT:
+            return "STALE STATE"
+        return self.delivery_state
+
+    def detection_mode(self, state):
+        if self.shirt_color_test:
+            return "SHIRT COLOR TEST"
+        if state in ("STANDALONE", "IDLE"):
+            return "HAND RAISE"
+        if state == "AT_RECIPIENT":
+            return "CROSSED ARMS"
+        return "PAUSED"
 
     def publish_request(self, request_count):
         message = String()
@@ -47,12 +88,19 @@ def image_to_bgr(msg):
 
 def has_crossed_forearms(points, scores):
     """Detect crossed arms using shoulders and wrists."""
+    return not crossed_pose_failures(points, scores)
+
+
+def crossed_pose_failures(points, scores):
+    """Return the pose checks that prevented a crossed-arms match."""
+    if points is None:
+        return ("SHOW ONE PERSON AND BOTH WRISTS",)
 
     # Only require shoulders and wrists.
     required = (5, 6, 9, 10)
 
     if any(not scores[i] >= 0.25 for i in required):
-        return False
+        return ("SHOW BOTH SHOULDERS AND WRISTS",)
 
     left_shoulder = points[5]
     right_shoulder = points[6]
@@ -65,7 +113,7 @@ def has_crossed_forearms(points, scores):
     )
 
     if shoulder_width < 10:
-        return False
+        return ("FACE THE CAMERA WITH BOTH SHOULDERS VISIBLE",)
 
     center_x, shoulder_y = (
         left_shoulder + right_shoulder
@@ -75,9 +123,9 @@ def has_crossed_forearms(points, scores):
         left_shoulder[0] - right_shoulder[0]
     )
 
-    # Each wrist should be on the opposite side
-    # of the body, allowing a small tolerance.
-    tolerance = 0.10 * shoulder_width
+    # Accept wrists near the center even if the pose model places them
+    # slightly on their original side, as can happen with overlapping arms.
+    tolerance = 0.35 * shoulder_width
 
     left_crossed = (
         (left_wrist[0] - center_x) * direction
@@ -89,35 +137,93 @@ def has_crossed_forearms(points, scores):
         > -tolerance
     )
 
-    # Both wrists should be within the chest region.
+    # Allow a high X or a low cross while still bounding wrist height.
     vertical_valid = all(
-        shoulder_y - 0.6 * shoulder_width
+        shoulder_y - 0.9 * shoulder_width
         < wrist[1]
-        < shoulder_y + 1.5 * shoulder_width
+        < shoulder_y + 1.9 * shoulder_width
         for wrist in (left_wrist, right_wrist)
     )
 
-    return left_crossed and right_crossed and vertical_valid
+    failures = []
+    if not left_crossed and not right_crossed:
+        failures.append("MOVE BOTH WRISTS TOWARD CHEST CENTER")
+    elif not left_crossed:
+        failures.append("MOVE LEFT WRIST TOWARD CHEST CENTER")
+    elif not right_crossed:
+        failures.append("MOVE RIGHT WRIST TOWARD CHEST CENTER")
+    if not vertical_valid:
+        failures.append("KEEP BOTH WRISTS NEAR CHEST HEIGHT")
+    return tuple(failures)
+
+
+def hand_raise_observation(points, scores, frame_height):
+    """Return True for raised, False for lowered, or None for unclear."""
+    margin = frame_height * 0.04
+    visible_arms = 0
+    for shoulder, wrist in ((5, 9), (6, 10)):
+        if scores[shoulder] >= 0.5 and scores[wrist] >= 0.5:
+            visible_arms += 1
+            if points[wrist, 1] < points[shoulder, 1] - margin:
+                return True
+    return False if visible_arms == 2 else None
+
+
+def show_shirt_sample(frame, annotated_frame, points, scores):
+    if points is None or not all(scores[i] >= 0.5 for i in (5, 6)):
+        return "SHOW BOTH SHOULDERS"
+    left, right = points[5:7]
+    width = abs(left[0] - right[0])
+    if width < 10:
+        return "MOVE CLOSER"
+    x, y = (left + right) / 2
+    height, frame_width = frame.shape[:2]
+    x0, x1 = max(0, int(x - width * 0.12)), min(frame_width, int(x + width * 0.12))
+    y0, y1 = max(0, int(y + width * 0.25)), min(height, int(y + width * 0.48))
+    if x0 >= x1 or y0 >= y1:
+        return "SHOW UPPER TORSO"
+    blue, green, red = np.median(frame[y0:y1, x0:x1], axis=(0, 1)).astype(int)
+    cv2.rectangle(annotated_frame, (x0, y0), (x1, y1), (255, 255, 255), 2)
+    return f"SHIRT SAMPLE RGB: {red}, {green}, {blue}"
 
 
 def run_detection(node):
-    model = YOLO("yolo11n-pose.pt")  # human pose model
+    model = YOLO("yolo11n-pose.pt")
     image_topic = node.get_parameter("image_topic").value
     camera = None
     subscription = None
     latest_image = None
+    last_frame_at = None
+    last_preview = np.zeros((180, 640, 3), dtype=np.uint8)
+    last_phase = None
+    raised_since = lowered_since = crossed_since = None
+    raised_reported = crossed_reported = False
+    request_count = 0
+
+    def reset_holds():
+        nonlocal raised_since, lowered_since, crossed_since, raised_reported, crossed_reported
+        raised_since = lowered_since = crossed_since = None
+        raised_reported = crossed_reported = False
 
     def receive_image(msg):
         nonlocal latest_image
-        latest_image = msg
+        latest_image = (msg, time.monotonic())
 
-    raised_since = None  
-    lowered_since = None 
-    triggered = False  # locked in until both hands are down
-    request_count = 0
-    crossed_since = None
-    crossed_reported = False
-    last_pose_frame = None
+    def current_phase(now):
+        return node.active_state(now), node.phase_revision
+
+    def preview(frame, state, mode, status, confirmed=False):
+        frame = frame.copy()
+        color = (0, 255, 0) if confirmed else (0, 200, 255)
+        for y, label, text_color in (
+            (30, status, color),
+            (58, f"State: {state} | Mode: {mode}", (255, 255, 255)),
+            (86, f"Requests: {request_count}", (255, 255, 255)),
+        ):
+            cv2.putText(frame, label, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, text_color, 2)
+        cv2.imshow("Hand Raise Demo", frame)
+        return cv2.waitKey(1) & 0xFF == ord("q")
+
     try:
         if image_topic:
             subscription = node.create_subscription(
@@ -133,141 +239,145 @@ def run_detection(node):
 
         while rclpy.ok():
             if subscription is not None:
-                rclpy.spin_once(node, timeout_sec=0.2)
-                if latest_image is None:
-                    raised_since = lowered_since = None
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        break
-                    continue
-                frame = image_to_bgr(latest_image)
-                frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-                latest_image = None
-                latest_image = None
+                rclpy.spin_once(node, timeout_sec=0.2 if latest_image is None else 0.0)
+                frame = None
+                if latest_image is not None:
+                    image, frame_at = latest_image
+                    latest_image = None
+                    frame = cv2.rotate(image_to_bgr(image), cv2.ROTATE_90_CLOCKWISE)
             else:
+                rclpy.spin_once(node, timeout_sec=0.0)
                 ok, frame = camera.read()
+                frame_at = time.monotonic()
                 if not ok:
-                    print("Cannot read camera frame. Exiting.")
+                    node.get_logger().warning("Cannot read webcam frame. Exiting.")
                     break
 
-            # detect pose key points
-            result = model.predict(
-                frame, verbose=False, save=False, save_txt=False, save_crop=False
-            )[0]
-            annotated_frame = result.plot()  
-
-            # first version lets only detect one person to prevent overlap
-            # will show this when not detecting, detecting mutiple or keypoints unclear
-            status = "SHOW ONE PERSON AND BOTH WRISTS"
-            color = (0, 200, 255) # opencv -> BGR
-            observation = None  # None for unclear (not hands down)
-            crossed_arms = False
             now = time.monotonic()
+            phase = current_phase(now)
+            state = phase[0]
+            mode = node.detection_mode(state)
+            if phase != last_phase:
+                reset_holds()
+                last_phase = phase
 
-            # result is this frame's yolo detection, 
-            # the first selection checks there are keypoints,
-            # second selection check if these belong to the same person.
-            # * len(result.keypoints) is number of people not keypoints here.
-            if result.keypoints is not None and len(result.keypoints) == 1:
+            gap = (frame_at if frame is not None else now) - last_frame_at if last_frame_at is not None else 0
+            if gap > MAX_FRAME_GAP:
+                reset_holds()
+                node.get_logger().warning(
+                    f"Camera frame gap {gap:.2f}s in {state}; gesture holds reset.",
+                    throttle_duration_sec=2.0,
+                )
+                last_frame_at = None
 
-                # xy saves each person's keypoint pixels, we only need the first at index zero
-                # turn it into a numpy array of 17 (keypoints) by 2 (x,y coords).
-                points = result.keypoints.xy[0].cpu().numpy()
+            if frame is None:
+                if preview(last_preview, state, mode, "WAITING FOR CAMERA FRAME"):
+                    break
+                continue
 
-                # confidence about the keypoint's placement
-                confidence = result.keypoints.conf
-
-                if confidence is not None:
-
-                    # keypoint confidence array
-                    scores = confidence[0].cpu().numpy()
-                    if node.crossed_arms_publisher is not None:
-                        crossed_arms = has_crossed_forearms(points, scores)
-
-                    # assume no hand raised
-                    raised = False
-
-                    # visible sides of arm and wrist, could be 0,1,2
-                    visible_arms = 0
-
-                    # frame.shape is the height in pixels,
-                    # this is how much wrist must be higher than shoulder for the detection
-                    margin = frame.shape[0] * 0.04
-                    # COCO key points：left shoulder 5, right shoulder 6, left wrist 9, right wrist 10
-                    for shoulder, wrist in ((5, 9), (6, 10)):
-
-                        # for now wrist and shoulders values must be at least 0.5
-                        # we could change later if hard to detect
-                        if scores[shoulder] >= 0.5 and scores[wrist] >= 0.5:
-                            visible_arms += 1
-
-                            # get the y coord (0 is x), 
-                            # upper-left is origin, so lower in the image higher y
-                            if points[wrist, 1] < points[shoulder, 1] - margin:
-
-                                # one side satisfies
-                                raised = True
-                    
-                    # checked both sides, show the detection
-                    if raised:
-                        observation = True  # at least one hand raised
-                    elif visible_arms == 2:
-                        observation = False  # clear on both sides, but not raised
-
-            if last_pose_frame is not None and now - last_pose_frame > 0.5:
-                crossed_since = None
-            last_pose_frame = now
-            if crossed_arms:
-                observation = None  # A rejection pose must not also start a pickup.
-                if crossed_since is None:
-                    crossed_since = now
-                if not crossed_reported and now - crossed_since >= 1.0:
-                    node.crossed_arms_publisher.publish(String(data="Crossed_Arms"))
-                    node.get_logger().info("Published Crossed_Arms on /delivery/handover_gesture")
-                    crossed_reported = True
+            last_frame_at = frame_at
+            status = "GESTURE DETECTION PAUSED"
+            confirmed = False
+            if mode == "PAUSED":
+                last_preview = frame
             else:
-                crossed_since = None
-                crossed_reported = False
+                result = model.predict(
+                    frame, verbose=False, save=False, save_txt=False, save_crop=False
+                )[0]
+                last_preview = result.plot()
 
-            # turn frame detection into one request
-            if observation is True:
-                lowered_since = None
-                if triggered:
-                    status, color = "REQUEST SENT - LOWER BOTH HANDS", (0, 255, 0)
+                # Service state updates that arrived during inference before using this pose.
+                if node.delivery_demo:
+                    rclpy.spin_once(node, timeout_sec=0.0)
+                    if subscription is not None:
+                        rclpy.spin_once(node, timeout_sec=0.0)
+                now = time.monotonic()
+                updated_phase = current_phase(now)
+                if updated_phase != phase:
+                    reset_holds()
+                    last_phase = updated_phase
+                    state = updated_phase[0]
+                    mode = node.detection_mode(state)
+                    if preview(last_preview, state, mode, "WAITING FOR A NEW POSE"):
+                        break
+                    continue
+
+                points = scores = None
+                keypoints = result.keypoints
+                people = len(keypoints) if keypoints is not None else 0
+                if people == 1 and keypoints.conf is not None:
+                    points = keypoints.xy[0].cpu().numpy()
+                    scores = keypoints.conf[0].cpu().numpy()
+
+                if mode == "SHIRT COLOR TEST":
+                    status = show_shirt_sample(frame, last_preview, points, scores)
+                elif mode == "CROSSED ARMS":
+                    failures = crossed_pose_failures(points, scores)
+                    crossed = not failures
+                    if crossed:
+                        if crossed_since is None:
+                            crossed_since = frame_at
+                        elapsed = frame_at - crossed_since
+                        if not crossed_reported and elapsed >= 1.0:
+                            node.crossed_arms_publisher.publish(String(data="Crossed_Arms"))
+                            node.get_logger().info("Published Crossed_Arms on /delivery/handover_gesture")
+                            crossed_reported = True
+                        status = (
+                            "CROSSED ARMS DETECTED" if crossed_reported
+                            else f"HOLD CROSSED ARMS: {elapsed:.1f}/1.0s"
+                        )
+                        confirmed = crossed_reported
+                    else:
+                        crossed_since = None
+                        crossed_reported = False
+                        status = failures[0]
+
+                    visibility = (
+                        ", ".join(f"{name}={scores[i]:.2f}" for name, i in (
+                            ("left shoulder", 5), ("right shoulder", 6),
+                            ("left wrist", 9), ("right wrist", 10),
+                        )) if scores is not None else "unavailable"
+                    )
+                    node.get_logger().info(
+                        f"Crossed pose={crossed}, people={people}, "
+                        f"shoulder/wrist confidence: {visibility}, "
+                        f"pose checks: {', '.join(failures) or 'passed'}",
+                        throttle_duration_sec=2.0,
+                    )
                 else:
-                    if raised_since is None:
-                        raised_since = now
-                    elapsed = now - raised_since
-                    status = f"RAISING: {min(elapsed, 1.0):.1f}/1.0s"
-                    if elapsed >= 1.0:  # need to maintain raised for at least one second to trigger
-                        triggered = True
-                        request_count += 1
-                        node.publish_request(request_count)
-                        status, color = "REQUEST SENT", (0, 255, 0)
-                        print(f"[Request {request_count}] Would you like me to deliver an item?",
-                              flush=True)
-            elif observation is False:
-                raised_since = None
-                if lowered_since is None:
-                    lowered_since = now
-                if now - lowered_since >= 0.5:  # release after both hands lowered for more than a second
-                    triggered = False
-                status = "LOWER BOTH HANDS TO RESET" if triggered else "IDLE - RAISE A HAND"
-            else:
-                # stop counting when unclear, no one or multiple people in sight
-                raised_since = None
-                lowered_since = None
+                    observation = (
+                        hand_raise_observation(points, scores, frame.shape[0])
+                        if points is not None else None
+                    )
+                    status = "SHOW ONE PERSON AND BOTH WRISTS"
+                    if observation is True:
+                        lowered_since = None
+                        if raised_since is None:
+                            raised_since = frame_at
+                        elapsed = frame_at - raised_since
+                        if not raised_reported and elapsed >= 1.0:
+                            raised_reported = True
+                            request_count += 1
+                            node.publish_request(request_count)
+                            print(f"[Request {request_count}] Would you like me to deliver an item?",
+                                  flush=True)
+                        status = (
+                            "REQUEST SENT - LOWER BOTH HANDS" if raised_reported
+                            else f"RAISING: {elapsed:.1f}/1.0s"
+                        )
+                        confirmed = raised_reported
+                    elif observation is False:
+                        raised_since = None
+                        if lowered_since is None:
+                            lowered_since = frame_at
+                        if frame_at - lowered_since >= 0.5:
+                            raised_reported = False
+                        status = "LOWER BOTH HANDS TO RESET" if raised_reported else "RAISE A HAND"
+                    else:
+                        raised_since = lowered_since = None
 
-            if crossed_arms:
-                status = "CROSSED ARMS DETECTED" if crossed_reported else "HOLD CROSSED ARMS"
-                color = (0, 255, 0) if crossed_reported else (0, 200, 255)
-
-            cv2.putText(annotated_frame, f"Requests: {request_count}", (20, 65),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
-            cv2.putText(annotated_frame, status, (20, 35),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
-            cv2.imshow("Hand Raise Demo", annotated_frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break  
+            if preview(last_preview, state, mode, status, confirmed):
+                break
     finally:
         if camera is not None:
             camera.release()
@@ -277,16 +387,16 @@ def run_detection(node):
 
 
 def main(args=None):
-    rclpy.init(args=args)  
+    rclpy.init(args=args)
     node = None
     try:
         node = HandRaiseNode()
-        run_detection(node)  
+        run_detection(node)
     except KeyboardInterrupt:
         pass  # Ctrl+C exit
     finally:
         if node is not None:
-            node.destroy_node()  
+            node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
 
