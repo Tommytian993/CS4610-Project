@@ -11,6 +11,8 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 
+from study_delivery.demo_feedback import HAND_PREVIEW, PreviewPublisher
+
 
 THUMB_UP_SCORE = 0.75
 HOLD_SECONDS = 1.0
@@ -131,6 +133,11 @@ class HandoverGestureNode(Node):
 
         self.declare_parameter("rotate_clockwise", True)
         self.declare_parameter("show_preview", False)
+        self.declare_parameter("dashboard_preview", False)
+        self.dashboard_preview = (
+            PreviewPublisher(self, HAND_PREVIEW)
+            if self.get_parameter("dashboard_preview").value else None
+        )
         self.declare_parameter("thumb_up_score", THUMB_UP_SCORE)
         self.declare_parameter("enable_thumb_down", False)
         self.declare_parameter("enable_delivery_demo", False)
@@ -297,7 +304,7 @@ class HandoverGestureNode(Node):
             else:
                 status = f"Hold: {held_seconds:.1f}/{HOLD_SECONDS:.1f} s"
 
-        if self.show_preview:
+        if self.show_preview or self.dashboard_preview is not None:
             self.draw_preview(
                 rgb,
                 status,
@@ -354,12 +361,11 @@ class HandoverGestureNode(Node):
                 cv2.LINE_AA
             )
 
-        cv2.imshow(
-            PREVIEW_WINDOW,
-            preview
-        )
-
-        cv2.waitKey(1)
+        if self.dashboard_preview is not None:
+            self.dashboard_preview.publish(preview)
+        if self.show_preview:
+            cv2.imshow(PREVIEW_WINDOW, preview)
+            cv2.waitKey(1)
 
     def run(self):
 

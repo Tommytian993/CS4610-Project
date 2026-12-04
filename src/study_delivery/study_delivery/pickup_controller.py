@@ -4,6 +4,7 @@ from enum import Enum, auto
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
+from rclpy.qos import DurabilityPolicy, QoSProfile
 
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -26,6 +27,16 @@ class PickupState(Enum):
     COMPLETE = auto()
     HANDOFF_COMPLETE = auto()
     TURN_UNCONFIRMED = auto()
+
+
+STAGE_ACTIVITY = {
+    "READY": ("Hand raise", "Move to pickup position", "Ready for pickup"),
+    "CLOSE": ("Thumb up", "Close gripper", "Holding item"),
+    "RELEASE": ("Thumb down", "Open gripper", "Item released"),
+    "TURN_TO_RECIPIENT": ("Victory", "Turn toward recipient", "At recipient"),
+    "HANDOFF": ("OK", "Open gripper", "Handoff complete"),
+    "TURN_BACK": ("Crossed arms", "Turn back", "Holding item again"),
+}
 
 
 class PickupController(Node):
@@ -130,6 +141,10 @@ class PickupController(Node):
         )
 
         self.state_publisher = self.create_publisher(String, "/delivery/state", 1)
+        self.activity_publisher = self.create_publisher(
+            String, "/delivery/activity",
+            QoSProfile(depth=16, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
         self.state_timer = self.create_timer(0.2, self.publish_state)
         self.publish_state()
 
@@ -143,6 +158,19 @@ class PickupController(Node):
         self.state_publisher.publish(
             String(data="BUSY" if self.busy else self.state.name)
         )
+
+    def publish_activity(self, stage, outcome):
+        details = STAGE_ACTIVITY.get(stage)
+        if details is None:
+            return
+        gesture, action, completed = details
+        if outcome == "completed":
+            detail = completed if self.enabled else f"{completed} (simulated)"
+        elif outcome == "started":
+            detail = f"{action} ..."
+        else:
+            detail = f"{action} failed"
+        self.activity_publisher.publish(String(data=f"{gesture} · {detail}"))
 
     def arm(self, request, response):
         """Allow exactly one thumbs-up pickup attempt."""
@@ -208,11 +236,7 @@ class PickupController(Node):
             return
 
         if not self.enabled:
-            self.state = PickupState.READY
-            self.publish_state()
-            self.get_logger().info(
-                "DRY RUN: Hand raise received; WOULD MOVE TO READY. Waiting for Thumb_Up."
-            )
+            self.complete_stage("READY")
             return
 
         if (
@@ -231,6 +255,7 @@ class PickupController(Node):
             return
 
         if not self.client.server_is_ready():
+            self.publish_activity("READY", "failed")
             self.get_logger().error("Stretch action server unavailable. No motion sent.")
             return
 
@@ -291,6 +316,7 @@ class PickupController(Node):
             return
 
         if not self.client.server_is_ready():
+            self.publish_activity(stage, "failed")
             self.get_logger().error(f"Stretch action server unavailable. No {stage} sent.")
             return
 
@@ -335,6 +361,7 @@ class PickupController(Node):
             self.state = PickupState.COMPLETE
             message = "Delivery complete."
         self.publish_state()
+        self.publish_activity(stage, "completed")
         prefix = "" if self.enabled else "DRY RUN: "
         self.get_logger().info(prefix + message)
 
@@ -357,6 +384,7 @@ class PickupController(Node):
 
         self.busy = True
         self.publish_state()
+        self.publish_activity(stage, "started")
 
         self.get_logger().info(
             f"Sending pickup {stage} trajectory."
@@ -372,6 +400,7 @@ class PickupController(Node):
         except Exception as exc:
             self.busy = False
             self.publish_state()
+            self.publish_activity(stage, "failed")
 
             self.get_logger().error(
                 f"Could not send goal: {exc}"
@@ -386,6 +415,7 @@ class PickupController(Node):
             if not handle.accepted:
                 self.busy = False
                 self.publish_state()
+                self.publish_activity(stage, "failed")
 
                 self.get_logger().error(
                     f"Pickup {stage} goal rejected."
@@ -405,6 +435,7 @@ class PickupController(Node):
         except Exception as exc:
             self.busy = False
             self.publish_state()
+            self.publish_activity(stage, "failed")
 
             self.get_logger().error(
                 f"Goal response failure: {exc}"
@@ -430,6 +461,7 @@ class PickupController(Node):
                 self.complete_stage(stage)
             else:
                 self.publish_state()
+                self.publish_activity(stage, "failed")
                 self.get_logger().error(
                     f"PICKUP {stage} FAILED: "
                     f"status={outcome.status}, "
@@ -439,6 +471,7 @@ class PickupController(Node):
 
         except Exception as exc:
             self.publish_state()
+            self.publish_activity(stage, "failed")
             self.get_logger().error(
                 f"Could not read action result: {exc}"
             )

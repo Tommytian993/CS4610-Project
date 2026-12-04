@@ -45,6 +45,8 @@ setup(
 
             "handover_gesture = study_delivery.handover_gesture_node:main",
 
+            "delivery_dashboard = study_delivery.demo_dashboard:main",
+
             "pickup_controller = study_delivery.pickup_controller:main",
         ],
     },

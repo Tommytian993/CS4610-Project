@@ -8,7 +8,12 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
-from std_msgs.msg import String  # current stage simple strings for denoting someone requesting service
+from std_msgs.msg import String
+
+from study_delivery.demo_feedback import (
+    BODY_PREVIEW, SELECTION_QOS, SHIRT_COLORS, SHIRT_SELECTION,
+    PreviewPublisher, matches_shirt_color, shirt_sample_bounds,
+)
 
 
 STATE_TIMEOUT = 1.0
@@ -22,12 +27,24 @@ class HandRaiseNode(Node):
         self.declare_parameter("image_topic", "")
         self.declare_parameter("enable_delivery_demo", False)
         self.declare_parameter("shirt_color_test", False)
+        self.declare_parameter("require_shirt_color", False)
+        self.declare_parameter("dashboard_preview", False)
+        self.require_shirt_color = self.get_parameter("require_shirt_color").value
+        self.shirt_color = None
+        self.dashboard_preview = (
+            PreviewPublisher(self, BODY_PREVIEW)
+            if self.get_parameter("dashboard_preview").value else None
+        )
         self.delivery_demo = self.get_parameter("enable_delivery_demo").value
         self.shirt_color_test = self.get_parameter("shirt_color_test").value
         self.delivery_state = None
         self.state_received_at = None
         self.phase_revision = 0
 
+        if self.require_shirt_color:
+            self.color_subscription = self.create_subscription(
+                String, SHIRT_SELECTION, self.on_shirt_selection, SELECTION_QOS
+            )
         if self.delivery_demo:
             self.state_subscription = self.create_subscription(
                 String, "/delivery/state", self.on_delivery_state, 1
@@ -40,6 +57,11 @@ class HandRaiseNode(Node):
                 self.crossed_arms_publisher = self.create_publisher(
                     String, "/delivery/handover_gesture", 10
                 )
+
+    def on_shirt_selection(self, message):
+        if self.shirt_color is None and message.data in SHIRT_COLORS:
+            self.shirt_color = message.data
+            self.phase_revision += 1
 
     def on_delivery_state(self, message):
         now = time.monotonic()
@@ -61,6 +83,8 @@ class HandRaiseNode(Node):
         if self.shirt_color_test:
             return "SHIRT COLOR TEST"
         if state in ("STANDALONE", "IDLE"):
+            if self.require_shirt_color and self.shirt_color is None:
+                return "WAITING FOR SHIRT COLOR"
             return "HAND RAISE"
         if state == "AT_RECIPIENT":
             return "CROSSED ARMS"
@@ -170,18 +194,10 @@ def hand_raise_observation(points, scores, frame_height):
 
 
 def show_shirt_sample(frame, annotated_frame, points, scores):
-    if points is None or not all(scores[i] >= 0.5 for i in (5, 6)):
-        return "SHOW BOTH SHOULDERS"
-    left, right = points[5:7]
-    width = abs(left[0] - right[0])
-    if width < 10:
-        return "MOVE CLOSER"
-    x, y = (left + right) / 2
-    height, frame_width = frame.shape[:2]
-    x0, x1 = max(0, int(x - width * 0.12)), min(frame_width, int(x + width * 0.12))
-    y0, y1 = max(0, int(y + width * 0.25)), min(height, int(y + width * 0.48))
-    if x0 >= x1 or y0 >= y1:
-        return "SHOW UPPER TORSO"
+    bounds, status = shirt_sample_bounds(frame, points, scores)
+    if bounds is None:
+        return status
+    x0, y0, x1, y1 = bounds
     blue, green, red = np.median(frame[y0:y1, x0:x1], axis=(0, 1)).astype(int)
     cv2.rectangle(annotated_frame, (x0, y0), (x1, y1), (255, 255, 255), 2)
     return f"SHIRT SAMPLE RGB: {red}, {green}, {blue}"
@@ -221,6 +237,9 @@ def run_detection(node):
             (86, f"Requests: {request_count}", (255, 255, 255)),
         ):
             cv2.putText(frame, label, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, text_color, 2)
+        if node.dashboard_preview is not None:
+            node.dashboard_preview.publish(frame)
+            return False
         cv2.imshow("Hand Raise Demo", frame)
         return cv2.waitKey(1) & 0xFF == ord("q")
 
@@ -278,7 +297,9 @@ def run_detection(node):
             last_frame_at = frame_at
             status = "GESTURE DETECTION PAUSED"
             confirmed = False
-            if mode == "PAUSED":
+            if mode == "WAITING FOR SHIRT COLOR":
+                status = "CHOOSE SHIRT COLOR"
+            if mode in ("PAUSED", "WAITING FOR SHIRT COLOR"):
                 last_preview = frame
             else:
                 result = model.predict(
@@ -350,6 +371,18 @@ def run_detection(node):
                         if points is not None else None
                     )
                     status = "SHOW ONE PERSON AND BOTH WRISTS"
+                    if node.require_shirt_color and people == 1:
+                        bounds, status_hint = shirt_sample_bounds(frame, points, scores)
+                        if bounds is None:
+                            observation, status = None, status_hint
+                        else:
+                            x0, y0, x1, y1 = bounds
+                            match = matches_shirt_color(frame[y0:y1, x0:x1], node.shirt_color)
+                            color = (60, 210, 90) if match else (60, 70, 240)
+                            cv2.rectangle(last_preview, (x0, y0), (x1, y1), color, 2)
+                            if not match:
+                                observation = None
+                                status = f"SHIRT DOES NOT MATCH {node.shirt_color.upper()}"
                     if observation is True:
                         lowered_since = None
                         if raised_since is None:
@@ -359,8 +392,6 @@ def run_detection(node):
                             raised_reported = True
                             request_count += 1
                             node.publish_request(request_count)
-                            print(f"[Request {request_count}] Would you like me to deliver an item?",
-                                  flush=True)
                         status = (
                             "REQUEST SENT - LOWER BOTH HANDS" if raised_reported
                             else f"RAISING: {elapsed:.1f}/1.0s"
@@ -383,7 +414,8 @@ def run_detection(node):
             camera.release()
         if subscription is not None:
             node.destroy_subscription(subscription)
-        cv2.destroyAllWindows()
+        if node.dashboard_preview is None:
+            cv2.destroyAllWindows()
 
 
 def main(args=None):

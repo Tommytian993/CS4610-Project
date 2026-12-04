@@ -22,8 +22,6 @@ mkdir -p "$LOG_DIR"
 PIDS=()
 
 cleanup() {
-    echo "Stopping demo processes..."
-
     for pid in "${PIDS[@]}"; do
         kill -INT -- "-$pid" 2>/dev/null || true
     done
@@ -43,14 +41,23 @@ start_node() {
     local name="$1"
     shift
 
-    echo "Starting $name..."
-
-    setsid "$@" > >(tee "$LOG_DIR/$name.log") 2>&1 &
+    setsid "$@" > "$LOG_DIR/$name.log" 2>&1 &
     PIDS+=("$!")
+}
+
+exit_dashboard() {
+    if wait "$DASHBOARD_PID"; then
+        exit 0
+    fi
+    echo "Dashboard failed. See $LOG_DIR/dashboard.log" >&2
+    exit 1
 }
 
 wait_until() {
     for ((i=0; i<60; i++)); do
+        if ! kill -0 "$DASHBOARD_PID" 2>/dev/null; then
+            exit_dashboard
+        fi
         if "$@"; then
             return 0
         fi
@@ -72,20 +79,19 @@ camera_ready() {
         grep -Eq "Publisher count: [1-9][0-9]*"
 }
 
-echo "======================================"
-echo " PassIT - Stretch Delivery Demo"
-echo " Motion enabled: $MOTION"
-echo "======================================"
-
 # Prevent duplicate gesture or motion controllers.
 NODES="$(ros2 node list)"
 
 if echo "$NODES" | grep -Eq \
-    '/(pickup_controller|stretch_ack|handover_gesture|hand_raise|delivery_dialogue)$'; then
+    '/(pickup_controller|stretch_ack|handover_gesture|hand_raise_detector|hand_raise|delivery_dialogue|delivery_dashboard)$'; then
     echo "Existing demo nodes detected."
     echo "Stop the previous demo before continuing."
     exit 1
 fi
+
+start_node dashboard \
+    ros2 run study_delivery delivery_dashboard --ros-args -p enable_motion:="$MOTION"
+DASHBOARD_PID=${PIDS[-1]}
 
 # 1. Stretch driver (live mode only)
 if [[ "$MOTION" == "true" ]]; then
@@ -128,6 +134,8 @@ wait_until camera_ready /camera/color/image_raw/compressed
 start_node body_gestures \
     ros2 run study_delivery hand_raise --ros-args \
     -p image_topic:=/camera/color/image_raw \
+    -p require_shirt_color:=true \
+    -p dashboard_preview:=true \
     -p enable_delivery_demo:=true
 
 # 4. MediaPipe hand gestures
@@ -137,7 +145,7 @@ start_node hand_gestures \
     -p image_topic:=/camera/color/image_raw/compressed \
     -p model_path:="$PWD/models/gesture_recognizer.task" \
     -p rotate_clockwise:=true \
-    -p show_preview:=true \
+    -p dashboard_preview:=true \
     -p thumb_up_score:=0.55 \
     -p enable_delivery_demo:=true
 
@@ -165,10 +173,10 @@ else
 
 fi
 
-echo "======================================"
-echo " Demo processes launched."
-echo " Logs: $LOG_DIR"
-echo " Press Ctrl+C to shut down the demo."
-echo "======================================"
-
-wait -n "${PIDS[@]}"
+if ! kill -0 "$DASHBOARD_PID" 2>/dev/null; then
+    exit_dashboard
+fi
+if ! wait -n "${PIDS[@]}"; then
+    echo "A demo process exited with an error. See $LOG_DIR." >&2
+    exit 1
+fi
