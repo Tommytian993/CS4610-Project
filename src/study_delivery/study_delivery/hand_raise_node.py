@@ -46,40 +46,68 @@ def image_to_bgr(msg):
 
 
 def has_crossed_forearms(points, scores):
-    """Recognize a visible X across the chest using the two forearm segments."""
-    if any(not scores[index] >= 0.5 for index in range(5, 11)):
+    """Detect crossed forearms with relaxed geometric thresholds."""
+
+    # Lower keypoint confidence requirement.
+    if any(scores[index] < 0.35 for index in range(5, 11)):
         return False
 
-    left_shoulder, right_shoulder, left_elbow, right_elbow, left_wrist, right_wrist = points[5:11]
+    left_shoulder, right_shoulder, \
+    left_elbow, right_elbow, \
+    left_wrist, right_wrist = points[5:11]
+
     shoulder_width = abs(left_shoulder[0] - right_shoulder[0])
-    if shoulder_width < 1:
+
+    if shoulder_width < 15:
         return False
 
-    center_x, shoulder_y = (left_shoulder + right_shoulder) / 2
-    direction = np.sign(left_shoulder[0] - right_shoulder[0])
-    margin = 0.08 * shoulder_width
-    if not (
-        (left_elbow[0] - center_x) * direction > margin
-        and (right_elbow[0] - center_x) * direction < -margin
-        and (left_wrist[0] - center_x) * direction < -margin
-        and (right_wrist[0] - center_x) * direction > margin
-        and all(
-            shoulder_y - 0.30 * shoulder_width < wrist[1] < shoulder_y + shoulder_width
-            for wrist in (left_wrist, right_wrist)
-        )
-    ):
-        return False
+    center_x, shoulder_y = (
+        left_shoulder + right_shoulder
+    ) / 2
 
-    def side(start, end, point):
-        dx, dy = end - start
-        px, py = point - start
-        return dx * py - dy * px
+    direction = np.sign(
+        left_shoulder[0] - right_shoulder[0]
+    )
 
+    # Allow wrists to cross only slightly.
+    margin = 0.02 * shoulder_width
+
+    wrists_crossed = (
+        (left_wrist[0] - center_x) * direction < -margin
+        and
+        (right_wrist[0] - center_x) * direction > margin
+    )
+
+    # Allow elbows to move closer to the body center.
+    elbows_valid = (
+        (left_elbow[0] - center_x) * direction
+        > -0.10 * shoulder_width
+        and
+        (right_elbow[0] - center_x) * direction
+        < 0.10 * shoulder_width
+    )
+
+    # Allow a larger vertical gesture region.
+    wrists_in_range = all(
+        shoulder_y - 0.50 * shoulder_width
+        < wrist[1]
+        < shoulder_y + 1.20 * shoulder_width
+        for wrist in (left_wrist, right_wrist)
+    )
+
+    # Distinguish an intentional X from ordinary folded arms.
+    wrists_above_elbows = (
+        left_wrist[1] < left_elbow[1]
+        and
+        right_wrist[1] < right_elbow[1]
+    )
+
+    # No longer require exact forearm intersection.
     return (
-        side(left_elbow, left_wrist, right_elbow)
-        * side(left_elbow, left_wrist, right_wrist) < 0
-        and side(right_elbow, right_wrist, left_elbow)
-        * side(right_elbow, right_wrist, left_wrist) < 0
+        wrists_crossed
+        and elbows_valid
+        and wrists_in_range
+        and wrists_above_elbows
     )
 
 

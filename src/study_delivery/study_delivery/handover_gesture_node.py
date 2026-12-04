@@ -72,22 +72,46 @@ def image_to_rgb(msg, rotate_clockwise):
 
 
 def is_ok_sign(landmarks):
-    """Find the thumb-index ring and the three extended fingers."""
-    points = np.array([(point.x, point.y, point.z) for point in landmarks])
+    """Recognize an OK sign with relaxed geometric thresholds."""
+
+    points = np.array([
+        (point.x, point.y, point.z)
+        for point in landmarks
+    ])
+
     palm_width = np.linalg.norm(points[5] - points[17])
-    if palm_width <= 0 or np.linalg.norm(points[4] - points[8]) > 0.28 * palm_width:
+
+    if palm_width <= 0:
         return False
 
-    def finger_is_extended(mcp, pip, tip):
+    # Allow a larger gap between thumb and index fingertips.
+    ring_distance = np.linalg.norm(points[4] - points[8])
+
+    if ring_distance > 0.42 * palm_width:
+        return False
+
+    def finger_is_extended(mcp, pip, tip, threshold=0.65):
         lower = points[pip] - points[mcp]
         upper = points[tip] - points[pip]
-        length = np.linalg.norm(lower) * np.linalg.norm(upper)
-        return length > 0 and np.dot(lower, upper) > 0.82 * length
 
-    return not finger_is_extended(5, 6, 8) and all(
+        length = np.linalg.norm(lower) * np.linalg.norm(upper)
+
+        return length > 0 and np.dot(lower, upper) > threshold * length
+
+    # The index finger should still be bent.
+    index_bent = not finger_is_extended(5, 6, 8, threshold=0.90)
+
+    # Require only two of the three remaining fingers to be extended.
+    extended_count = sum(
         finger_is_extended(mcp, pip, tip)
-        for mcp, pip, tip in ((9, 10, 12), (13, 14, 16), (17, 18, 20))
+        for mcp, pip, tip in (
+            (9, 10, 12),
+            (13, 14, 16),
+            (17, 18, 20)
+        )
     )
+
+    return index_bent and extended_count >= 2
 
 
 class HandoverGestureNode(Node):

@@ -266,7 +266,7 @@ class PickupController(Node):
     def start_turn(self, stage, quarter_turn):
         # Position-mode base goals are relative. Use two increments to avoid wrapping at pi.
         self.start_gesture_action(
-            stage, ["rotate_mobile_base"], [[quarter_turn], [quarter_turn]], velocity=0.30
+            stage, ["rotate_mobile_base"], [[quarter_turn], [quarter_turn]], velocity=0.40
         )
 
     def start_gesture_action(self, stage, joints, positions, velocity=None):
@@ -324,7 +324,7 @@ class PickupController(Node):
 
         goal.trajectory.joint_names = joints
 
-        duration = self.duration if velocity is None else 8.0
+        duration = self.duration if velocity is None else 30.0
         for index, target in enumerate(positions, start=1):
             point = JointTrajectoryPoint()
             point.positions = target
