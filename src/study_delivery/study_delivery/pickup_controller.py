@@ -312,9 +312,17 @@ class PickupController(Node):
         elif stage == "HANDOFF":
             self.state = PickupState.HANDOFF_COMPLETE
             message = "Handoff complete. Gripper opened."
+
+        elif stage == "TURN_BACK":
+            self.state = PickupState.HOLDING
+            message = (
+                "Return turn complete. Gripper remains closed. "
+                "Waiting for Victory to resend or Thumb_Down to release."
+            )
+
         else:
             self.state = PickupState.COMPLETE
-            message = "Return turn complete. Gripper remains closed."
+            message = "Delivery complete."
         prefix = "" if self.enabled else "DRY RUN: "
         self.get_logger().info(prefix + message)
 
